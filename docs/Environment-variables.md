@@ -2,7 +2,23 @@
 
 ### `OBSCURA_ALLOW_PRIVATE_NETWORK`
 
-Allow fetches to loopback (`127.0.0.0/8`), RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), and link-local (`169.254.0.0/16`, including the `169.254.169.254` cloud-metadata endpoint) addresses. The deny-set also covers the unspecified address (`0.0.0.0` / `::`), IPv6 unique-local (`fc00::/7`), and any IPv4-mapped form of the above. Off by default to block SSRF.
+Allow fetches to addresses in the SSRF deny-set. Off by default to block SSRF. The deny-set is defined once, in `is_forbidden_ip` (`crates/obscura-ssrf/src/lib.rs`), and covers:
+
+| Kind | Ranges |
+| --- | --- |
+| Loopback and unspecified | `127.0.0.0/8`, `0.0.0.0/8`, `::1`, `::` |
+| Private (RFC 1918) | `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` |
+| Shared address space (RFC 6598, CGNAT) | `100.64.0.0/10`, which includes Tailscale addresses and the `100.100.100.200` cloud-metadata endpoint |
+| Link-local | `169.254.0.0/16` (including the `169.254.169.254` cloud-metadata endpoint), `fe80::/10` |
+| IPv6 unique-local | `fc00::/7` |
+| Multicast and broadcast | `224.0.0.0/4`, `255.255.255.255`, `ff00::/8` |
+| Documentation and benchmarking | `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`, `198.18.0.0/15`, `2001:db8::/32`, `3fff::/20` |
+| Other special-purpose IPv4 | `192.0.0.0/24` except `192.0.0.9` and `192.0.0.10`, `192.88.99.0/24`, `240.0.0.0/4` |
+| Other special-purpose IPv6 | `100::/64` (discard-only), `64:ff9b:1::/48` (local-use NAT64) |
+
+IPv6 addresses that embed an IPv4 address are unwrapped and the IPv4 address is checked against the rows above: IPv4-mapped (`::ffff:a.b.c.d`), IPv4-compatible (`::a.b.c.d`), NAT64 (`64:ff9b::/96`), 6to4 (`2002::/16`), and Teredo (`2001::/32`, server or client address).
+
+A target on a Tailscale or other CGNAT address therefore needs this setting, just like one on a private LAN address.
 
 The guard validates at DNS-resolution time as well as on literal hosts, so a public hostname that resolves to a forbidden address is rejected at connect time (DNS-rebinding safe), not just hosts written as raw IPs.
 
@@ -51,6 +67,16 @@ OBSCURA_MODULE_BUDGET_MS=10000 obscura serve
 ```
 
 This shorter budget applies when the document body already contains more than 50 descendant nodes, where modules are normally progressive enhancement and should not delay navigation indefinitely. For an unmounted SPA shell, Obscura instead gives each module the full `OBSCURA_SCRIPT_DEADLINE_MS` budget so the app has time to mount. Module network requests remain independently bounded by `OBSCURA_FETCH_TIMEOUT_MS`.
+
+### `OBSCURA_ISOLATE_STARTUP_CONCURRENCY`
+
+How many pages may start their JavaScript engine at the same time. Every navigation restores a fresh V8 isolate from the startup snapshot; this bounds how many of those restorations run at once across all CDP connections in the process.
+
+The default is half the logical CPUs, at least `2` and at most `4`. A higher value shortens the queue when many pages navigate together, at the cost of more CPU contention and a higher peak memory. A lower value does the opposite. Values that are not a positive integer are ignored.
+
+```bash
+OBSCURA_ISOLATE_STARTUP_CONCURRENCY=6 obscura serve
+```
 
 ### `OBSCURA_CDP_COMMAND_TIMEOUT_MS`
 
@@ -101,6 +127,7 @@ OBSCURA_FETCH_TIMEOUT_MS=15000 obscura serve
 ### `OBSCURA_PROXY`
 
 Default proxy URL for `serve` and direct `obscura-worker` invocations.
+An invalid explicit proxy configuration is rejected rather than ignored.
 The `scrape` command passes its `--proxy` value to workers through this variable;
 an unset `--proxy` clears the inherited worker value. Use `--proxy` for `fetch`,
 `scrape`, and `mcp`.
@@ -147,6 +174,22 @@ OBSCURA_SHOT_W=1440 OBSCURA_SHOT_H=1000 \
   obscura fetch https://example.com --screenshot page.png
 ```
 
+## WebGL preview
+
+These variables affect Linux builds compiled with `native-webgl`. The tested
+preview archive is Linux x86-64 only; standard archives do not include the
+feature. See
+[WebGL preview](WebGL-preview.md) for the archive layout and a working command.
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `OBSCURA_WEBGL_ENABLE` | Unset | Set to exactly `1` to allow `canvas.getContext('webgl')` to start the helper. |
+| `OBSCURA_WEBGL_HELPER` | Unset | Path to the `obscura-webgl-helper` executable. |
+| `OBSCURA_WEBGL_RUNTIME_DIR` | Unset | Directory containing the bundled ANGLE/SwiftShader libraries. |
+
+Without the helper, runtime, or working sandbox, WebGL context creation
+returns `null`. Set the variables before starting the Obscura process.
+
 ## Stealth and identity
 
 These tune the browser identity the engine presents so it stays internally consistent. See [Configure stealth and proxies](Configure-stealth-and-proxies.md) for the full picture.
@@ -184,7 +227,10 @@ OBSCURA_GEOLOCATION="40.7128,-74.0060" obscura serve
 
 ### `OBSCURA_PROFILE`
 
-Pin a specific browser profile from the built-in pool by index (`0`-based). Each profile keeps `navigator.platform`, `userAgentData`, and the UA string internally consistent. Without it a single stable profile is used.
+Pin a specific browser profile from the built-in pool by index (`0`-based).
+Each profile keeps `navigator.platform`, `userAgentData`, and the UA string
+internally consistent. The stealth HTTP transport uses its own profile.
+Neither profile selection pins randomized JavaScript fingerprint values.
 
 ```bash
 OBSCURA_PROFILE=2 obscura serve
@@ -196,6 +242,33 @@ Opt into picking a random profile per browser context instead of the stable defa
 
 ```bash
 OBSCURA_ROTATE_PROFILE=1 obscura serve
+```
+
+### `OBSCURA_FINGERPRINT_SEED`
+
+Set a process-wide seed for Obscura's randomized JavaScript fingerprint
+values. Use a decimal integer from `0` to `4294967295`. With the same seed,
+Obscura build and identity settings, seeded values are reproducible across
+navigations, pages, frames, workers, CDP connections, and restarts. This works
+with or without `--stealth` and does not require `--storage-dir`.
+
+Unset keeps per-document randomization. Invalid values log a warning and are
+ignored. The seed does not select a UA or TLS profile, change network settings,
+or override CDP emulation. Native rendering can still depend on host fonts and
+other inputs. Reuse a seed only for sessions you want to be linkable.
+
+```bash
+OBSCURA_FINGERPRINT_SEED=3742901571 obscura serve --stealth
+```
+
+### `OBSCURA_IDENTITIES_DIR`
+
+Directory holding saved identities. Defaults to
+`$XDG_CONFIG_HOME/obscura/identities`, `~/.config/obscura/identities`, or
+`%APPDATA%\obscura\identities` on Windows. See [Manage identities](Manage-identities.md).
+
+```bash
+OBSCURA_IDENTITIES_DIR=/srv/obscura/identities obscura --identity alice serve
 ```
 
 ## MCP
@@ -262,7 +335,7 @@ V8 flags are passed via `--v8-flags`, not environment variables:
 obscura --v8-flags "--max-old-space-size=2048 --expose-gc" serve
 ```
 
-Defaults are `--max-old-space-size=4096 --max-semi-space-size=4 --optimize-for-size` on 64-bit systems. In the current V8, `--optimize-for-size` overrides the requested semi-space cap to **1 MiB**, not 4 MiB. The old-generation ceiling remains 4 GB.
+Defaults are `--max-old-space-size=4096 --max-semi-space-size=4 --optimize-for-size --baseline-batch-compilation-threshold=131072` on 64-bit systems. The last one keeps V8 from baseline-compiling a small page's functions in the background, where the page is gone before the code is used; pass `--baseline-batch-compilation-threshold=4096` to restore V8's own default. In the current V8, `--optimize-for-size` overrides the requested semi-space cap to **1 MiB**, not 4 MiB. The old-generation ceiling remains 4 GB.
 
 User flags are appended after the defaults, but V8 applies flag implications afterwards. To change the young-generation cap, also disable size optimization, for example `obscura --v8-flags "--no-optimize-for-size --max-semi-space-size=8" serve`. This can reduce GC CPU at the cost of more memory; measure the complete workload before adopting it. Use `--v8-flags "--print-flag-values"` to inspect the effective settings after V8 initialization.
 
